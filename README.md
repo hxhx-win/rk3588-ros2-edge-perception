@@ -1,292 +1,321 @@
 # 基于 RK3588 与 ROS2 的机器人端侧视觉感知部署系统
 
-## 1. 项目定位
+## 1. 项目目标
 
-项目目标是基于 RK3588 构建机器人端侧视觉感知部署系统，完成从摄像头或视频流输入、RKNN NPU 推理、ROS2 感知节点封装，到 RViz2 / MoveIt2 / NERO 仿真链路对接的完整闭环。
+本项目面向端侧 AI 部署、嵌入式视觉与机器人感知岗位，基于 RK3588、RKNN Runtime 和 ROS2 Humble，构建一套从视频输入、NPU 推理、机器人感知消息发布，到三维目标定位和 NERO / MoveIt2 运动规划输入的完整系统。
 
-核心链路：
+第一版不追求真实机械臂抓取，而是优先完成一个可复现、可测试、可扩展的闭环：
 
 ```text
-Camera / RTSP / Video
+Camera / Video / RTSP
         ↓
-RK3588 端侧视频采集
+RK3588 视频采集与预处理
         ↓
-RGA / OpenCV 预处理
+RKNN YOLO11 NPU 推理
         ↓
-RKNN YOLO 推理
+ROS2 Detection2DArray / Debug Image / Perf
         ↓
-ROS2 topic 发布检测结果
+双目或深度信息生成目标三维位置
         ↓
-RViz2 / MoveIt2 / NERO 仿真链路消费检测结果
+TF2 转换到 base_link
         ↓
-可选：RTSP 低延迟回传 / 目标跟随 / 抓取目标点生成
+NERO + MoveIt2 仿真规划
 ```
 
-项目重点不是完整实机抓取，而是证明以下能力：
+项目需要证明的核心能力：
 
-- RK3588 端侧 AI 部署能力
-- RKNN 模型转换与板端推理能力
-- C++ 视频推理 pipeline 设计能力
-- ROS2 机器人感知节点封装能力
-- 检测结果到机器人规划输入的接口设计能力
-- 端侧性能统计与优化能力
-
----
-
-## 2. 最终项目成果
-
-最终需要产出：
-
-1. RK3588 上运行的 YOLO RKNN 推理程序
-2. ROS2 Humble 感知节点 `rknn_yolo_node`
-3. 支持 USB Camera / 视频文件 / RTSP 输入
-4. 发布 `/detections` 检测结果 topic
-5. 发布 `/debug_image` 可视化图像 topic
-6. 发布 `/perception/perf` 性能统计 topic
-7. RViz2 可视化检测结果
-8. 可选接入 NERO MoveIt2 仿真，生成目标位姿
-9. 可选接入 RTSP 推流，远程查看端侧视觉结果
-10. README、架构图、部署文档、性能报告、演示视频
+- ONNX 到 RKNN 的模型转换、量化和精度验证
+- RK3588 板端 C++ 推理与资源管理
+- 实时视频推理流水线和最新帧调度策略
+- ROS2 感知节点、消息、参数、QoS 和 launch 设计
+- 2D 检测结果与深度信息融合生成 3D 目标位置
+- TF2 坐标变换和 MoveIt2 规划接口
+- FPS、吞吐量、端到端延迟、数据年龄、CPU、内存和温度分析
+- RGA、DMA-BUF、MPP 和 RTSP 等硬件链路优化扩展
 
 ---
 
-## 3. 推荐开源底座与参考资料
+## 2. 技术路线与项目组合
 
-### 3.1 RKNN 官方工具链
+本项目不从单一仓库直接照搬，而是采用四层组合方案。
 
-仓库：<https://github.com/airockchip/rknn-toolkit2>
+### 2.1 官方模型与部署基线
 
-用途：
+使用以下官方项目完成模型转换、RKNN C API 推理和性能基线：
 
-- ONNX 转 RKNN
-- INT8 / FP16 量化
-- `eval_perf` 性能评估
-- `eval_memory` 内存评估
-- RKNN C API 推理
-- RKNN Lite2 Python API 推理
+- [airockchip/rknn-toolkit2](https://github.com/airockchip/rknn-toolkit2)
+- [airockchip/rknn_model_zoo](https://github.com/airockchip/rknn_model_zoo)
 
-这是 RK3588 NPU 部署的主线工具链。
-
-### 3.2 rknn_model_zoo
-
-仓库：<https://github.com/airockchip/rknn_model_zoo>
-
-用途：
-
-- 官方模型样例
-- YOLOv8 / YOLO11 / OCR / RetinaFace 等模型部署参考
-- Python API 与 C API 推理流程
-- 模型导出与转换流程参考
-
-优先关注：
+重点使用：
 
 ```text
-examples/yolov8
 examples/yolo11
-examples/ppocr
-examples/retinaface
+examples/yolov8
+examples/yolov8_pose
+examples/yolov8_seg
 ```
 
-### 3.3 kaylorchen/rk3588-yolo-demo
+这一层负责：
 
-仓库：<https://github.com/kaylorchen/rk3588-yolo-demo>
+- PyTorch / ONNX 到 RKNN
+- FP16 与 INT8 模型生成
+- 量化校准数据准备
+- Python 与 C API 结果对齐
+- RK3588 推理性能和内存基线
 
-用途：
+### 2.2 RK3588 底层视频流水线
 
-- 作为主要二次开发底座
-- RK3588 + YOLOv8 + C++ 多线程推理 demo
-- 支持摄像头与视频文件输入
-
-计划改造方向：
-
-- 封装为 ROS2 节点
-- 增加 detection topic
-- 增加 debug image topic
-- 增加 FPS / latency 性能统计
-- 增加配置文件与 launch 文件
-
-### 3.4 yuunnn-w/rknn-cpp-yolo
-
-仓库：<https://github.com/yuunnn-w/rknn-cpp-yolo>
-
-用途：
-
-- 参考 YOLOv11 + RKNN C++ 部署
-- 参考 RGA 硬件预处理
-- 参考 C++ 工程结构与性能优化方式
-
-适合作为第二阶段优化参考，不一定作为主仓库。
-
-### 3.5 mgonzs13/yolo_ros
-
-仓库：<https://github.com/mgonzs13/yolo_ros>
-
-用途：
-
-- 参考 ROS2 YOLO wrapper 的 topic 设计
-- 参考 detection、debug image、tracking 等接口组织方式
-
-本项目不直接使用其推理后端，而是将其 ROS2 接口设计思路迁移到 RK3588 RKNN 推理后端。
-
-### 3.6 AgileX / NERO 资料
-
-AgileX GitHub：<https://github.com/agilexrobotics>
-
-NERO + MoveIt2 教程：<https://discourse.openrobotics.org/t/control-nero-s-7-dof-effortlessly-with-moveit-2-part-i/53123>
-
-用途：
-
-- NERO 机械臂 URDF / SDK / ROS package 参考
-- MoveIt2 仿真规划链路参考
-- 后续实机控制与夹爪控制参考
-
-前期不依赖真实机械臂，只需要完成 MoveIt2 / RViz2 仿真闭环。
-
-### 3.7 ROS2 Humble 官方资料
-
-ROS2 Humble 文档：<https://docs.ros.org/en/humble/Installation.html>
-
-建议使用：
+可参考已购买的付费项目，学习和复用其允许二次开发的部分：
 
 ```text
-Ubuntu 22.04 + ROS2 Humble
+V4L2
+  ↓
+DRM / DMA-BUF
+  ↓
+RGA
+  ├── RKNN NPU 推理
+  └── MPP 硬件编码 → RTSP / RTP
 ```
 
-### 3.8 Rockchip MPP / RGA / 推流参考
+该部分定位为底层视频与推理基础设施参考，而不是最终机器人项目。
 
-MPP 仓库：<https://github.com/rockchip-linux/mpp>
+需要重点理解并重新验证：
 
-ffmpeg-rockchip：<https://github.com/nyanmisaka/ffmpeg-rockchip>
+- V4L2 缓冲区模式和帧格式
+- DMA-BUF fd 的所有权、传递和生命周期
+- RGA 输入输出格式、stride 和对齐
+- RKNN 普通输入与 zero-copy 输入差异
+- MPP 编码输入缓冲区管理
+- 采集、推理、编码和发送线程之间的背压
+- 吞吐量与端到端延迟的区别
 
-用途：
+> 注意：未经授权，不将付费项目原始源码、文档或模型直接提交到公开仓库。公开仓库只保留自己编写、允许再发布或来自兼容许可证开源项目的代码。
 
-- 后期扩展 MPP 硬件编码
-- 后期扩展 RTSP 低延迟回传
-- 参考 RGA / MPP 硬件链路
+### 2.3 ROS2 机器人感知主线
 
-推流不是第一阶段主线，优先级低于 RKNN + ROS2 感知节点。
+#### 主要参考：YOLO11 + RKNN + ROS2 + 双目测距
+
+- [catlitter111/yolo11_rknn_ROS2](https://github.com/catlitter111/yolo11_rknn_ROS2)
+
+适合参考：
+
+- ROS2 Humble 功能包结构
+- RKNN YOLO11 节点
+- `vision_msgs/Detection2DArray`
+- 调试图像发布
+- 双目距离服务
+- 参数文件与 launch 文件
+
+本项目在此基础上补齐：
+
+- 标准化时间戳和 frame_id
+- 检测与深度数据同步
+- CameraInfo 和内参管理
+- TF2 坐标转换
+- 性能消息和数据年龄统计
+- 更严格的线程退出、错误处理和长稳测试
+
+#### 实时调度参考：只保留最新帧
+
+- [JalenLv/ros2_rknn_yolo](https://github.com/JalenLv/ros2_rknn_yolo)
+
+重点借鉴其专用推理工作线程和“新帧覆盖旧待处理帧”的策略：
+
+```text
+ROS2 Image Callback
+        ↓
+仅保留最新待处理帧
+        ↓
+独立推理线程
+        ↓
+发布检测结果
+```
+
+机器人控制更关注最新感知结果，而不是完整处理已经过时的历史帧。因此需要同时统计：
+
+- 推理 FPS
+- 单帧推理时间
+- 端到端延迟
+- 发布结果对应图像的数据年龄
+- 丢帧数和待处理帧覆盖次数
+
+#### ROS2 接口与三维检测设计参考
+
+- [mgonzs13/yolo_ros](https://github.com/mgonzs13/yolo_ros)
+
+重点参考：
+
+- `/yolo/detections`
+- `/yolo/detections_3d`
+- `/yolo/debug_image`
+- 深度图与检测框融合
+- TF2 转换到 `base_link`
+- Lifecycle Node
+- 检测启停服务和参数化设计
+
+本项目不直接使用其 Ultralytics 推理后端，而是将其 ROS2 工程设计迁移到 RKNN C++ 后端。
+
+### 2.4 机器人应用层
+
+参考：
+
+- [AgileX Robotics GitHub](https://github.com/agilexrobotics)
+- [NERO + MoveIt2 教程](https://discourse.openrobotics.org/t/control-nero-s-7-dof-effortlessly-with-moveit-2-part-i/53123)
+- [ROS2 Humble 文档](https://docs.ros.org/en/humble/Installation.html)
+- [MoveIt2 文档](https://moveit.picknik.ai/)
+
+第一版机器人闭环：
+
+```text
+检测 cup / bottle
+        ↓
+选择目标并获得像素中心
+        ↓
+使用双目 / 深度相机获得深度
+        ↓
+反投影到 camera_frame
+        ↓
+TF2 转换到 base_link
+        ↓
+生成 PoseStamped
+        ↓
+MoveIt2 规划至目标附近
+```
 
 ---
 
-## 4. 总体架构
+## 3. 总体架构
 
 ```text
-┌─────────────────────────────────────────────┐
-│                  Camera Input                │
-│ USB Camera / RTSP / Video File / ROS Image   │
-└─────────────────────┬───────────────────────┘
-                      │
-                      ▼
-┌─────────────────────────────────────────────┐
-│              Capture Module                  │
-│ OpenCV / GStreamer / V4L2                    │
-└─────────────────────┬───────────────────────┘
-                      │
-                      ▼
-┌─────────────────────────────────────────────┐
-│             Preprocess Module                │
-│ resize / letterbox / color convert           │
-│ first: OpenCV                                │
-│ later: RGA                                   │
-└─────────────────────┬───────────────────────┘
-                      │
-                      ▼
-┌─────────────────────────────────────────────┐
-│              RKNN Inference                  │
-│ YOLOv8 / YOLO11                              │
-│ RKNN Runtime C API                           │
-└─────────────────────┬───────────────────────┘
-                      │
-                      ▼
-┌─────────────────────────────────────────────┐
-│             Postprocess Module               │
-│ decode / NMS / bbox mapping                  │
-└─────────────────────┬───────────────────────┘
-                      │
-                      ▼
-┌─────────────────────────────────────────────┐
-│                ROS2 Wrapper                  │
-│ /detections                                  │
-│ /debug_image                                 │
-│ /target_pose                                 │
-│ /perception/perf                             │
-└─────────────────────┬───────────────────────┘
-                      │
-                      ▼
-┌─────────────────────────────────────────────┐
-│             Robot Application                │
-│ RViz2 / MoveIt2 / NERO Simulation            │
-│ optional: target following / grasp target    │
-└─────────────────────────────────────────────┘
+┌───────────────────────────────────────────────────────────┐
+│ 输入层                                                     │
+│ USB UVC Camera / Stereo Camera / Video File / RTSP         │
+└───────────────────────────┬───────────────────────────────┘
+                            │
+                            ▼
+┌───────────────────────────────────────────────────────────┐
+│ 视频采集层                                                 │
+│ 基线：OpenCV / ROS2 Image                                  │
+│ 优化：V4L2 + DMA-BUF                                       │
+└───────────────────────────┬───────────────────────────────┘
+                            │
+                            ▼
+┌───────────────────────────────────────────────────────────┐
+│ 预处理层                                                   │
+│ resize / letterbox / color convert / normalize             │
+│ 基线：CPU / OpenCV                                         │
+│ 优化：RGA                                                  │
+└───────────────────────────┬───────────────────────────────┘
+                            │
+                            ▼
+┌───────────────────────────────────────────────────────────┐
+│ 推理层                                                     │
+│ YOLO11 RKNN Runtime C API                                  │
+│ INT8 / FP16 / NPU core mask / 多上下文对比                 │
+└───────────────────────────┬───────────────────────────────┘
+                            │
+                            ▼
+┌───────────────────────────────────────────────────────────┐
+│ 后处理与实时调度层                                         │
+│ decode / confidence filter / NMS / bbox restore            │
+│ 最新帧覆盖 / 有界队列 / 超时和丢帧统计                     │
+└───────────────────────────┬───────────────────────────────┘
+                            │
+              ┌─────────────┴──────────────┐
+              ▼                            ▼
+┌──────────────────────────┐  ┌─────────────────────────────┐
+│ ROS2 机器人感知接口       │  │ 可选视频回传                │
+│ Detection2DArray          │  │ OSD → MPP H.264 → RTSP      │
+│ Detection3DArray          │  └─────────────────────────────┘
+│ Debug Image / Perf        │
+└─────────────┬────────────┘
+              │
+              ▼
+┌───────────────────────────────────────────────────────────┐
+│ 三维定位与机器人接口                                       │
+│ Depth / Stereo + CameraInfo → camera_frame → TF2           │
+│ → base_link → PoseStamped                                  │
+└───────────────────────────┬───────────────────────────────┘
+                            │
+                            ▼
+┌───────────────────────────────────────────────────────────┐
+│ NERO / MoveIt2                                             │
+│ RViz2 仿真规划，后期扩展真实机械臂和手眼标定               │
+└───────────────────────────────────────────────────────────┘
 ```
+
+---
+
+## 4. 项目边界
+
+### 4.1 第一版必须完成
+
+- YOLO11 ONNX 到 RKNN 转换
+- RK3588 C++ 单图与视频推理
+- ROS2 Humble RKNN 感知节点
+- `Detection2DArray` 和调试图像发布
+- 最新帧调度和有界队列
+- 性能分段统计
+- RViz2 可视化
+- 双目或深度相机目标距离获取
+- `camera_frame` 到 `base_link` 的 TF2 转换
+- NERO + MoveIt2 仿真目标规划
+- 环境、部署、测试和问题复盘文档
+
+### 4.2 第二阶段优化
+
+- OpenCV 预处理替换为 RGA
+- ROS2 intra-process communication
+- 减少 `sensor_msgs/Image` 与 `cv::Mat` 的额外复制
+- V4L2 + DMA-BUF 采集
+- RKNN zero-copy 输入
+- MPP 编码和 RTSP 回传
+- Lifecycle Node
+- systemd 启动与异常恢复
+- 24 小时长稳测试
+
+### 4.3 暂不承诺
+
+- 全链路严格意义上的单缓冲区零拷贝
+- 真实 NERO 抓取成功率
+- 完整眼在手 / 眼在外手眼标定
+- 多路 1080p 工业级视频分析
+- RKLLM / VLM 多模态部署
+- 未实测的 FPS、延迟或性能提升数字
 
 ---
 
 ## 5. 所需硬件
 
-### 5.1 最小必备硬件
+### 5.1 必备硬件
 
-1. RK3588 / RK3588S 开发板  
-   推荐 16GB 内存起步，预算允许则选择 32GB。
+| 硬件 | 建议配置 | 用途 |
+|---|---|---|
+| RK3588 开发板 | 16GB RAM + 128GB eMMC | 板端采集、RKNN 推理和 ROS2 节点 |
+| 主动散热 | 散热片 + 风扇 | 避免长时间 NPU 运行降频 |
+| 稳定电源 | 按板卡官方规格 | 避免摄像头、NPU、NVMe 同时工作掉电 |
+| USB 摄像头 | UVC，优先 USB3.0 | 第一阶段视频输入 |
+| 网线 | 千兆以太网 | SSH、ROS2 多机通信和 RTSP 测试 |
+| USB 串口模块 | 3.3V TTL | 系统和驱动故障排查 |
+| x86 开发机 | Ubuntu 22.04 | RKNN 转换、RViz2 和 MoveIt2 仿真 |
 
-2. 主动散热  
-   RK3588 长时间运行 NPU 推理时需要关注温度，建议风扇 + 散热片。
+说明：
 
-3. 稳定电源  
-   按开发板规格选择，避免摄像头、NPU、NVMe 同时工作时掉电。
+- `16GB` 是运行内存，`128GB` 是 eMMC 存储。
+- 16GB RAM 足够完成 YOLO11 + RKNN + ROS2 感知节点。
+- RViz2、MoveIt2 和 NERO 仿真优先放在 PC 端运行，减少 RK3588 图形和内存负担。
 
-4. USB 摄像头  
-   推荐 USB3.0 UVC 摄像头，前期优先使用普通 USB 摄像头降低调试难度。
+### 5.2 推荐扩展硬件
 
-5. NVMe SSD  
-   推荐 512GB 起，用于系统、模型、日志、视频测试数据。
+| 硬件 | 优先级 | 用途 |
+|---|---:|---|
+| NVMe SSD 512GB | P1 | 视频数据、模型版本、日志和编译缓存 |
+| 双目相机或深度相机 | P1 | 2D 检测结果转三维位置 |
+| 功耗计 | P2 | 功耗和能效测试 |
+| 真实 NERO 机械臂 | P2 | 后期实机轨迹、标定和抓取验证 |
+| MIPI CSI 相机 | P3 | 后期产品化视频链路验证 |
 
-6. 网线 / 千兆交换机  
-   用于 SSH、ROS2 多机通信、RTSP 测试。
-
-7. USB 串口模块  
-   用于系统启动失败、网络异常、内核日志排查。
-
-### 5.2 推荐硬件
-
-1. RK3588 16GB / 32GB 板卡  
-   可选 Rock 5B、Orange Pi 5 Plus、Firefly RK3588 系列。
-
-2. USB3 工业相机或普通 UVC 摄像头
-
-3. MIPI 摄像头，可选  
-   后期更贴近真实产品，但前期调试成本高，不建议第一阶段使用。
-
-4. 深度相机，可选  
-   RealSense / Orbbec，用于 2D bbox 到 3D pose 的目标定位。
-
-5. NERO 机械臂，可选  
-   前期不需要真实机械臂，后期做实机闭环再使用。
-
-6. x86 Ubuntu 开发机  
-   用于模型转换、ROS2 可视化、MoveIt2 仿真。
-
-### 5.3 是否需要真实机械臂
-
-前期不需要。
-
-前期主要验证：
-
-- RK3588 端侧视觉部署能力
-- ROS2 感知节点封装能力
-- 检测结果接入机器人软件栈能力
-- 性能优化和工程化能力
-
-真实 NERO 机械臂主要用于后期验证：
-
-- 手眼标定
-- 真实抓取误差
-- MoveIt2 轨迹执行
-- 夹爪控制
-- 安全限位
-- 碰撞风险
-
-秋招项目第一版做到 RK3588 + ROS2 + MoveIt2 仿真闭环即可。
+前期不需要真实机械臂。第一版只需通过 RViz2 / MoveIt2 完成从感知结果到规划目标的仿真闭环。
 
 ---
 
@@ -294,13 +323,11 @@ ffmpeg-rockchip：<https://github.com/nyanmisaka/ffmpeg-rockchip>
 
 ### 6.1 PC 开发机
 
-建议环境：
-
 ```text
-OS: Ubuntu 22.04
+OS: Ubuntu 22.04 x86_64
 ROS2: Humble
 Python: 3.10
-C++: C++14 / C++17
+C++: C++17
 Build: CMake + colcon
 ```
 
@@ -312,478 +339,600 @@ PyTorch
 ONNX
 onnxsim
 Netron
+NumPy
+OpenCV
 ```
 
-机器人工具：
+机器人软件：
 
 ```text
+ROS2 Humble
 MoveIt2
 RViz2
-xacro
+vision_msgs
+sensor_msgs
+geometry_msgs
+cv_bridge
+image_transport
+message_filters
+tf2_ros
+tf2_geometry_msgs
 robot_state_publisher
-tf2
+xacro
 ```
 
-PC 主要负责：
+PC 负责：
 
-- ONNX 导出
-- RKNN 转换
-- 模型精度验证
-- ROS2 package 编译
-- RViz2 可视化
-- MoveIt2 仿真
+- 模型导出与 RKNN 转换
+- PC 端基准结果生成
+- RViz2 显示
+- NERO / MoveIt2 仿真
+- 性能数据整理和报告生成
 
 ### 6.2 RK3588 板端
 
-建议环境：
-
 ```text
-OS: Ubuntu 22.04 / Debian 11 / vendor Linux
-Runtime:
-  - rknpu2
-  - RKNN Runtime
-  - RKNN Toolkit Lite2，可选
-  - librga
-  - mpp，可选
-  - OpenCV
-  - GStreamer，可选
-  - ROS2 Humble，推荐
-Build:
-  - gcc / g++
-  - cmake
-  - colcon
-  - make
-  - pkg-config
-Debug:
-  - ssh
-  - htop
-  - perf
-  - dmesg
-  - journalctl
+OS: 板卡官方 Ubuntu 22.04 / Debian 或已验证 Vendor Linux
+Architecture: aarch64
+ROS2: Humble
+Build: GCC/G++ + CMake + colcon
 ```
 
-板端主要负责：
+板端依赖：
 
-- 摄像头采集
-- RKNN 推理
-- ROS2 节点运行
-- 性能统计
-- 可选 RTSP 推流
+```text
+rknpu2 / librknnrt
+RKNN Runtime C API
+OpenCV
+ROS2 Humble
+vision_msgs
+cv_bridge
+image_transport
+librga（第二阶段）
+MPP（第二阶段）
+GStreamer 或自定义 RTSP 模块（第二阶段）
+```
+
+调试工具：
+
+```text
+ssh
+v4l2-ctl
+media-ctl
+top / htop
+pidstat
+perf
+dmesg
+journalctl
+tegrastats 不适用于 RK3588，需使用板卡提供的 NPU/温度节点
+```
+
+必须记录并固定：
+
+- Kernel 版本
+- rknpu 驱动版本
+- RKNN Runtime 版本
+- RKNN-Toolkit2 版本
+- librga 版本
+- MPP 版本
+- ROS2 版本
+- 编译器版本
 
 ---
 
-## 7. 推荐项目目录结构
+## 7. 推荐仓库结构
 
 ```text
-rk3588_ros2_edge_perception/
+rk3588-ros2-edge-perception/
 ├── README.md
+├── LICENSE
 ├── docs/
-│   ├── 01_environment_setup.md
-│   ├── 02_model_convert.md
-│   ├── 03_rknn_runtime.md
-│   ├── 04_ros2_node_design.md
-│   ├── 05_moveit2_integration.md
-│   ├── 06_performance_report.md
-│   └── 07_troubleshooting.md
+│   ├── 01_environment.md
+│   ├── 02_model_conversion.md
+│   ├── 03_rknn_cpp_runtime.md
+│   ├── 04_ros2_architecture.md
+│   ├── 05_stereo_depth.md
+│   ├── 06_tf2_moveit2.md
+│   ├── 07_performance.md
+│   ├── 08_long_run_test.md
+│   └── 09_troubleshooting.md
+├── third_party/
+│   └── README.md
 ├── models/
+│   ├── README.md
 │   ├── onnx/
 │   ├── rknn/
-│   └── dataset/
-├── scripts/
+│   └── calibration/
+├── tools/
 │   ├── export_onnx.py
-│   ├── convert_to_rknn.py
-│   ├── benchmark_rknn.py
-│   └── collect_calib_data.py
-├── src/
-│   ├── rknn_engine/
-│   │   ├── rknn_engine.cpp
-│   │   ├── rknn_engine.hpp
-│   │   └── tensor_utils.hpp
-│   ├── yolo_postprocess/
-│   │   ├── yolo_decode.cpp
-│   │   ├── nms.cpp
-│   │   └── yolo_types.hpp
-│   ├── video_pipeline/
-│   │   ├── camera_reader.cpp
-│   │   ├── rtsp_reader.cpp
-│   │   ├── preprocess.cpp
-│   │   └── blocking_queue.hpp
-│   └── ros2_node/
-│       ├── rknn_yolo_node.cpp
-│       ├── target_pose_node.cpp
-│       └── performance_node.cpp
-├── launch/
-│   ├── rknn_yolo.launch.py
-│   ├── camera_demo.launch.py
-│   └── nero_moveit_demo.launch.py
-├── config/
-│   ├── yolo.yaml
-│   ├── camera.yaml
-│   └── robot.yaml
-├── msg/
-│   └── PerceptionPerf.msg
-├── systemd/
-│   └── rknn_perception.service
-└── tools/
-    ├── draw_architecture.py
-    └── latency_analyzer.py
+│   ├── convert_rknn.py
+│   ├── compare_outputs.py
+│   ├── collect_calibration.py
+│   └── analyze_latency.py
+├── rknn_yolo_core/
+│   ├── include/
+│   ├── src/
+│   ├── CMakeLists.txt
+│   └── tests/
+├── rknn_yolo_ros2/
+│   ├── include/
+│   ├── src/
+│   ├── config/
+│   ├── launch/
+│   ├── CMakeLists.txt
+│   └── package.xml
+├── target_localization/
+│   ├── include/
+│   ├── src/
+│   ├── config/
+│   ├── launch/
+│   ├── CMakeLists.txt
+│   └── package.xml
+├── nero_moveit_bridge/
+│   ├── src/
+│   ├── config/
+│   ├── launch/
+│   ├── CMakeLists.txt
+│   └── package.xml
+├── benchmark/
+│   ├── configs/
+│   ├── scripts/
+│   └── results/
+└── deploy/
+    ├── systemd/
+    └── scripts/
 ```
+
+`third_party/README.md` 记录参考项目、许可证、版本和修改来源。付费项目源码不直接放入公开仓库。
 
 ---
 
-## 8. 分阶段开发计划
+## 8. ROS2 接口设计
 
-### 第 0 阶段：项目选型与环境搭建
+### 8.1 输入
+
+| Topic | 类型 | 说明 |
+|---|---|---|
+| `/camera/image_raw` | `sensor_msgs/msg/Image` | RGB 图像输入 |
+| `/camera/camera_info` | `sensor_msgs/msg/CameraInfo` | 相机内参 |
+| `/camera/depth/image_raw` | `sensor_msgs/msg/Image` | 可选深度图 |
+
+对于板端直采模式，也可以由节点内部直接打开 V4L2 设备，但必须保留 ROS2 Image 输入模式以便仿真和回归测试。
+
+### 8.2 输出
+
+| Topic | 类型 | 说明 |
+|---|---|---|
+| `/perception/detections_2d` | `vision_msgs/msg/Detection2DArray` | 二维检测结果 |
+| `/perception/detections_3d` | `vision_msgs/msg/Detection3DArray` | 三维检测结果 |
+| `/perception/debug_image` | `sensor_msgs/msg/Image` | 检测可视化 |
+| `/perception/target_pose` | `geometry_msgs/msg/PoseStamped` | 机器人目标位姿 |
+| `/perception/perf` | 自定义消息 | 性能统计 |
+
+### 8.3 性能消息建议
+
+```text
+std_msgs/Header header
+float32 capture_ms
+float32 preprocess_ms
+float32 inference_ms
+float32 postprocess_ms
+float32 publish_ms
+float32 end_to_end_ms
+float32 data_age_ms
+float32 fps
+uint64 received_frames
+uint64 inferred_frames
+uint64 replaced_frames
+uint64 dropped_frames
+float32 cpu_percent
+float32 memory_mb
+float32 npu_load
+float32 temperature_c
+```
+
+### 8.4 QoS 原则
+
+- 图像输入：`SensorDataQoS`，Best Effort，Keep Last 1~2
+- 检测输出：Reliable 或 Best Effort，根据控制链路需求选择
+- 调试图像：Best Effort，Keep Last 1
+- 目标位姿：Reliable，Keep Last 1
+- 禁止无界队列积累历史帧
+
+---
+
+## 9. 分阶段开发计划
+
+## 阶段 0：环境基线与版本冻结
 
 周期：2~3 天
 
-目标：确认板子、系统、工具链能用。
-
 任务：
 
-1. RK3588 刷系统
-2. SSH 连接
-3. 摄像头可用性测试
-4. 安装 RKNN Runtime / rknpu2
-5. PC 安装 RKNN-Toolkit2
-6. PC 和板端安装 ROS2 Humble
-7. 跑通 ROS2 talker/listener
+1. RK3588 刷写和启动系统
+2. 核对 NPU 驱动、RKNN Runtime 和系统版本
+3. 使用 `v4l2-ctl` 验证摄像头格式和帧率
+4. PC 安装 RKNN-Toolkit2
+5. PC 与 RK3588 安装 ROS2 Humble
+6. 跑通跨设备 talker/listener 和图像 topic
+7. 建立 `docs/01_environment.md`
 
-验收标准：
+验收：
 
-- RK3588 能识别摄像头
-- 板端能运行一个最简单 RKNN demo
-- PC 和 RK3588 能进行 ROS2 topic 通信
+- 摄像头可稳定采集
+- 官方 RKNN demo 可运行
+- PC 与 RK3588 ROS2 通信正常
+- 所有软件版本已记录
+
+失败处理：
+
+- 优先切回板卡官方镜像和官方 Runtime 组合
+- 不在版本未冻结前同时升级 Kernel、rknpu 和 Toolkit
 
 ---
 
-### 第 1 阶段：跑通 RKNN YOLO
+## 阶段 1：YOLO11 RKNN 基线
 
 周期：3~5 天
 
-目标：先不碰 ROS2，先把 RKNN 推理跑通。
-
 任务：
 
-1. 从 rknn_model_zoo 跑 YOLOv8 / YOLO11
-2. 完成 ONNX 转 RKNN
-3. 板端 Python 推理
-4. 板端 C++ 推理
-5. 单图输出检测框
-6. 记录 inference time
+1. 使用官方 YOLO11 ONNX 模型
+2. 转换 FP16 和 INT8 RKNN
+3. 准备量化校准图像
+4. 对比 ONNX、RKNN Python 和 RKNN C++ 输出
+5. 完成单图 benchmark
+6. 输出转换和精度说明
 
-验收标准：
+验收：
 
-- 能在 RK3588 上跑 YOLO RKNN
-- 能输出 bbox、class、score
-- 有一份 `model_convert.md`
+- 输出类别、置信度和 bbox 与基线基本一致
+- 能记录单次推理时间和模型内存
+- 不虚构未完成的精度或性能数据
 
----
-
-### 第 2 阶段：视频输入与 C++ pipeline
-
-周期：5~7 天
-
-目标：从单图 demo 变成实时视频检测。
-
-任务：
-
-1. 接入 USB Camera
-2. 接入视频文件
-3. 可选接入 RTSP
-4. 封装 capture / preprocess / inference / postprocess
-5. 使用多线程队列
-6. 输出 FPS、preprocess、inference、postprocess 时间
-
-初版可以先用 OpenCV，不要一开始就追求全链路 DMA-BUF 零拷贝。先做出闭环，再替换优化。
-
-验收标准：
-
-- 摄像头实时检测
-- 视频文件实时检测
-- 控制台持续输出性能指标
-
----
-
-### 第 3 阶段：ROS2 节点封装
-
-周期：5~7 天
-
-目标：让项目从检测 demo 变成机器人感知节点。
-
-任务：
-
-1. 创建 ROS2 package: `rknn_yolo_ros2`
-2. 封装 `rknn_yolo_node`
-3. 支持参数：
-   - `model_path`
-   - `input_type`
-   - `camera_id`
-   - `rtsp_url`
-   - `conf_threshold`
-   - `nms_threshold`
-   - `image_width`
-   - `image_height`
-4. 发布：
-   - `/rk3588_yolo/detections`
-   - `/rk3588_yolo/debug_image`
-   - `/rk3588_yolo/perf`
-5. RViz2 显示 `debug_image`
-6. `ros2 topic echo` 查看检测结果
-
-消息类型建议：
-
-第一版优先使用 `vision_msgs/Detection2DArray`。如果 `vision_msgs` 编译或依赖处理较麻烦，先用自定义 `DetectionArray.msg`。
-
-验收标准：
-
-- `ros2 run` 能启动节点
-- RViz2 能看到检测图像
-- `ros2 topic echo` 能看到检测结果
-- 性能 topic 能看到 FPS / latency
-
----
-
-### 第 4 阶段：接入 NERO / MoveIt2 仿真
-
-周期：5~7 天
-
-目标：让项目变成机器人相关，而不是普通视觉项目。
-
-任务：
-
-1. 加载 NERO URDF / MoveIt2 配置
-2. RViz2 中显示机械臂
-3. 写 `target_pose_node`
-4. 将 bbox 中心点转换为目标点
-5. 暂时假设固定深度 z
-6. 发布 `/target_pose`
-7. MoveIt2 规划到目标点附近
-
-第一版可以不做真实抓取，只做：
+产出：
 
 ```text
-检测 cup / bottle / person
-        ↓
-生成 target pose
-        ↓
-RViz2 中 NERO 机械臂规划到目标附近
+docs/02_model_conversion.md
+docs/03_rknn_cpp_runtime.md
+tools/convert_rknn.py
+tools/compare_outputs.py
 ```
-
-验收标准：
-
-- 检测结果能生成目标 pose
-- MoveIt2 能接收目标并规划
-- RViz2 中能看到规划轨迹
 
 ---
 
-### 第 5 阶段：性能优化
+## 阶段 2：C++ 实时视频推理
 
 周期：5~7 天
 
-目标：把项目做成能面试讲的工程项目。
+第一版：
 
-优化方向：
-
-P0：
-
-1. 统计 capture / preprocess / inference / postprocess / publish 时间
-2. 单线程 vs 多线程对比
-3. 队列积压和丢帧策略
-4. CPU / memory / temperature 统计
-
-P1：
-
-1. OpenCV resize 替换为 RGA resize
-2. YOLOv8n vs YOLO11n 对比
-3. FP16 vs INT8 对比
-4. 不同输入分辨率对比
-
-P2：
-
-1. V4L2 DMABUF
-2. MPP 编码
-3. RTSP 低延迟回传
-
-验收标准：
-
-- 有 `performance_report.md`
-- 有表格和图
-- 能讲清楚瓶颈在哪里，优化后提升多少
-
----
-
-### 第 6 阶段：服务化与部署
-
-周期：3~5 天
-
-目标：提高项目完整度。
+```text
+OpenCV / ROS Image
+        ↓
+CPU preprocess
+        ↓
+RKNN C++ inference
+        ↓
+YOLO postprocess
+```
 
 任务：
 
-1. systemd 开机自启
-2. 配置文件 yaml
-3. 日志输出
-4. crash 自动重启
-5. 模型路径配置化
-6. 一键启动 launch 文件
-7. README 完善
+1. 支持视频文件和 USB Camera
+2. 拆分采集、推理和输出模块
+3. 建立有界队列
+4. 推理线程只处理最新帧
+5. 正确处理退出、异常和资源释放
+6. 分段统计耗时
 
-验收标准：
+验收：
 
-- 开机自动启动感知节点
-- 崩溃后自动拉起
-- 修改配置无需重新编译
-
----
-
-## 9. 秋招压缩版时间表
-
-### 第 1 周
-
-完成：
-
-- RK3588 环境
-- RKNN YOLO 单图推理
-- 摄像头实时检测
-
-产出：
-
-- 环境文档
-- 单图检测截图
-- 摄像头检测视频
-
-### 第 2 周
-
-完成：
-
-- C++ pipeline
-- 多线程队列
-- FPS / latency 统计
-
-产出：
-
-- C++ demo
-- 性能初版报告
-
-### 第 3 周
-
-完成：
-
-- ROS2 节点封装
-- `/detections`
-- `/debug_image`
-- RViz2 可视化
-
-产出：
-
-- ROS2 package
-- RViz2 演示视频
-
-### 第 4 周
-
-完成：
-
-- NERO MoveIt2 仿真接入
-- `target_pose_node`
-- `performance_report.md`
-- README
-- 简历项目描述
-
-产出：
-
-- GitHub 项目
-- 架构图
-- 性能报告
-- 1 分钟演示视频
+- 连续运行 30 分钟无明显内存增长
+- 推理忙时不会无限积压
+- 输出结果时间戳与输入帧一致
+- 可统计被替换和丢弃的帧数
 
 ---
 
-## 10. 关键技术点与面试问题
+## 阶段 3：ROS2 感知节点
 
-### 10.1 RKNN 部署
+周期：5~7 天
 
-1. ONNX 转 RKNN 的流程是什么？
-2. INT8 量化为什么需要 calibration dataset？
-3. RKNN C API 推理流程是什么？
-4. RKNN 输入输出 tensor 怎么管理？
-5. 模型精度下降怎么排查？
+任务：
 
-### 10.2 视频 pipeline
+1. 创建 `rknn_yolo_core` 与 `rknn_yolo_ros2`
+2. 订阅 `sensor_msgs/Image`
+3. 发布 `Detection2DArray`
+4. 发布调试图像和性能消息
+5. 参数化模型路径、阈值、NMS、输入尺寸和最大推理 FPS
+6. 增加 launch 和 yaml
+7. RViz2 / rqt_image_view 验证
 
-1. 摄像头输入是什么格式？
-2. 为什么要 resize / letterbox？
-3. RGB / BGR / NV12 有什么区别？
-4. 预处理耗时占比多少？
-5. 为什么后处理 NMS 可能成为瓶颈？
+验收：
 
-### 10.3 ROS2
-
-1. 为什么发布 Detection2DArray？
-2. debug_image 和 detection topic 如何同步？
-3. QoS 怎么选？
-4. 节点参数如何配置？
-5. 多机 ROS2 通信怎么排查？
-
-### 10.4 机器人
-
-1. bbox 怎么变成机械臂目标点？
-2. 没有深度相机时怎么处理？
-3. camera frame 到 base_link 怎么转换？
-4. MoveIt2 在这里负责什么？
-5. 实机阶段还缺什么？
-
-### 10.5 性能优化
-
-1. FPS 和 latency 有什么区别？
-2. 单帧耗时如何拆分？
-3. 多线程为什么不一定提升端到端延迟？
-4. 队列积压怎么处理？
-5. RGA 相比 CPU resize 的收益在哪里？
+- topic、frame_id 和 timestamp 正确
+- 节点停止时推理线程可安全退出
+- 推理异常不导致资源泄漏
+- 可以在 PC 端回放 rosbag 做回归测试
 
 ---
 
-## 11. 简历项目描述
+## 阶段 4：双目 / 深度目标三维定位
+
+周期：5~7 天
+
+优先顺序：
+
+1. 先使用成熟深度相机或现有双目节点
+2. 再研究双目匹配参数和性能优化
+
+任务：
+
+1. 获取 CameraInfo
+2. 同步 Detection2D 与 depth image
+3. 对 bbox 中心或区域进行深度鲁棒估计
+4. 由像素和深度反投影到 camera frame
+5. 发布 Detection3DArray 和 PoseStamped
+6. 处理无效深度、遮挡和越界
+
+验收：
+
+- 静态目标重复定位结果稳定
+- 无效深度不会生成错误目标
+- 三维点 frame_id 和时间戳正确
+
+限制：
+
+- 固定深度只能用于接口联调，不能作为真实抓取定位结果
+- 需要在文档中明确双目基线、内参和误差来源
+
+---
+
+## 阶段 5：NERO + MoveIt2 仿真闭环
+
+周期：5~7 天
+
+任务：
+
+1. 加载 NERO URDF 和 MoveIt2 配置
+2. 建立 camera frame 到 base_link 的 TF
+3. 目标筛选：类别、置信度和工作空间约束
+4. 生成目标 PoseStamped
+5. MoveIt2 规划至目标附近的预抓取位姿
+6. RViz2 显示目标点和轨迹
+
+验收：
+
+- 检测目标可转换到 `base_link`
+- 目标越界时拒绝规划
+- MoveIt2 能生成无碰撞仿真轨迹
+- 不宣称已完成真实机械臂抓取
+
+---
+
+## 阶段 6：RK3588 硬件链路优化
+
+周期：5~10 天，按秋招时间选择完成范围
+
+优化优先级：
+
+### P0：必须完成
+
+- CPU 预处理、推理和后处理分段统计
+- 最新帧调度
+- 有界队列和背压
+- 单线程与异步线程对比
+- INT8 与 FP16 对比
+
+### P1：建议完成
+
+- OpenCV resize 替换为 RGA
+- 减少 Image 到 cv::Mat 的复制
+- ROS2 intra-process communication
+- NPU core mask 与上下文数量对比
+
+### P2：时间充足再做
+
+- V4L2 DMABUF
+- RKNN zero-copy
+- MPP H.264 编码
+- RTSP 远程监看
+- systemd 和 watchdog
+
+每个优化必须提供：
+
+```text
+现象与基线
+候选瓶颈
+验证实验
+修改点
+优化前后指标
+限制和副作用
+```
+
+---
+
+## 阶段 7：测试、文档和秋招材料
+
+周期：3~5 天
+
+测试：
+
+- 单元测试：letterbox、bbox restore、NMS、坐标反投影
+- 回归测试：固定输入图像与 rosbag
+- 压力测试：30 分钟、2 小时、可选 24 小时
+- 异常测试：摄像头断开、RTSP 断流、模型路径错误、深度缺失
+- 资源测试：CPU、内存、NPU、温度和线程数量
+
+最终产出：
+
+```text
+README.md
+docs/ 环境与设计文档
+performance_report.md
+troubleshooting.md
+1~2 分钟演示视频
+架构图
+简历项目描述
+面试问题与真实数据
+```
+
+---
+
+## 10. 四周秋招压缩计划
+
+### 第 1 周：模型与板端闭环
+
+- 冻结环境版本
+- YOLO11 ONNX 转 RKNN
+- C++ 单图推理
+- USB Camera 实时检测
+- 输出模型转换文档
+
+### 第 2 周：ROS2 工程化
+
+- 拆分 `rknn_yolo_core` 和 ROS2 wrapper
+- `Detection2DArray`
+- 调试图像
+- 最新帧线程模型
+- 性能消息和 rosbag 回归
+
+### 第 3 周：机器人三维定位
+
+- 接入双目或深度相机
+- Detection2D + depth → 3D point
+- TF2 到 `base_link`
+- 发布目标 PoseStamped
+
+### 第 4 周：MoveIt2 与性能报告
+
+- NERO / MoveIt2 仿真
+- 工作空间约束
+- 完成 P0 性能优化
+- 整理 README、架构图、报告和演示视频
+
+RGA、DMA-BUF、MPP 和 RTSP 根据剩余时间作为增强项，不阻塞主线交付。
+
+---
+
+## 11. 性能测试规范
+
+禁止只报告一个“FPS”。至少报告：
+
+| 指标 | 说明 |
+|---|---|
+| 输入帧率 | 摄像头实际输出帧率 |
+| 推理吞吐量 | 每秒完成的推理次数 |
+| 单帧推理时间 | RKNN run 的耗时 |
+| 预处理时间 | resize、颜色转换等耗时 |
+| 后处理时间 | decode、过滤、NMS 耗时 |
+| 端到端延迟 | 采集时间戳到结果发布时间 |
+| 数据年龄 | 控制节点收到结果时原始图像已过去多久 |
+| 丢帧 / 替换帧 | 实时调度导致的帧舍弃数量 |
+| CPU / 内存 | 进程资源占用 |
+| NPU 利用率 | 在可获取时记录 |
+| 温度 / 降频 | 长时间运行稳定性 |
+
+测试记录必须包含：
+
+- 模型名称
+- 输入分辨率
+- FP16 / INT8
+- RKNN Toolkit 与 Runtime 版本
+- NPU core mask
+- 推理线程或上下文数
+- 是否包含采集、预处理、后处理、显示、编码和推流
+- 测试时长
+
+---
+
+## 12. 风险与应对
+
+### 12.1 版本不兼容
+
+风险：Toolkit、Runtime、NPU 驱动版本不匹配。
+
+应对：
+
+- 优先使用官方推荐组合
+- 冻结版本并记录
+- 每次只升级一个组件
+
+### 12.2 开源项目可复现性不足
+
+风险：README 完整但源码依赖缺失或路径硬编码。
+
+应对：
+
+- 先审查 CMake、package.xml、模型和第三方库
+- 在干净工作空间验证
+- 不直接依赖未维护的私有服务或绝对路径
+
+### 12.3 付费项目版权
+
+风险：将付费源码公开可能违反授权。
+
+应对：
+
+- 只作为本地参考
+- 自行重构接口和机器人模块
+- 公开仓库保留来源和许可证说明
+
+### 12.4 高吞吐但高延迟
+
+风险：增加线程和上下文提升 FPS，却导致数据年龄增大。
+
+应对：
+
+- 有界队列
+- 只保留最新帧
+- 同时报告吞吐量、端到端延迟和数据年龄
+
+### 12.5 机器人三维定位误差
+
+风险：bbox 中心不代表抓取点，深度和 TF 误差叠加。
+
+应对：
+
+- 第一版只做目标规划输入
+- 记录误差和适用距离
+- 实机阶段补手眼标定、抓取点估计和闭环校正
+
+---
+
+## 13. 简历项目描述模板
+
+> 以下内容必须根据真实完成情况和实测数据修改，不能提前写入未完成能力。
 
 ```text
 基于 RK3588 与 ROS2 的机器人端侧视觉感知部署系统
 
-- 基于 RK3588 NPU 与 RKNN Runtime 完成 YOLO 系列模型端侧部署，打通 ONNX→RKNN 转换、量化、板端 C++ 推理和性能评估流程；
-- 设计端侧视频推理 pipeline，支持 USB Camera / 视频文件 / RTSP 输入，完成图像采集、预处理、RKNN 推理、YOLO 后处理和检测结果输出；
-- 将 C++ 推理模块封装为 ROS2 Humble 感知节点，发布目标检测结果、调试图像和 FPS/latency 性能指标，并在 RViz2 中完成可视化；
-- 对接 NERO 机械臂 MoveIt2 仿真链路，将检测目标转换为机器人目标点，完成端侧视觉感知到机器人运动规划输入的闭环验证；
-- 设计多线程生产者-消费者流水线，统计 capture、preprocess、inference、postprocess 和 ROS publish 各阶段耗时，针对队列积压、预处理开销和端到端延迟进行优化。
+- 基于 RK3588 NPU 和 RKNN Runtime 完成 YOLO11 模型从 ONNX 转换、INT8 量化到板端 C++ 推理的部署链路，并建立 ONNX、RKNN Python 与 C++ 输出一致性验证；
+- 将 RKNN 推理引擎封装为 ROS2 Humble 感知节点，发布 Detection2DArray、调试图像和性能指标，采用独立推理线程与最新帧覆盖策略避免历史图像积压；
+- 融合双目 / 深度图与相机内参，将二维检测结果反投影到 camera frame，并通过 TF2 转换到 base_link，生成机器人目标 PoseStamped；
+- 对接 NERO 机械臂 MoveIt2 仿真，完成目标筛选、工作空间约束和预抓取位姿规划，打通端侧感知到运动规划输入的闭环；
+- 拆分采集、预处理、推理、后处理和 ROS 发布耗时，统计 FPS、端到端延迟、数据年龄、丢帧、CPU、内存和温度，并针对队列调度和 RGA 预处理进行优化。
 ```
 
 ---
 
-## 12. 项目边界
-
-第一版不要承诺：
-
-- 全链路 DMA-BUF 零拷贝
-- 真实 NERO 抓取成功率
-- 完整手眼标定
-- 多路 RTSP 工业级稳定运行
-- RKLLM / VLM 多模态部署
-
-第一版项目边界：
+## 14. 推荐执行顺序
 
 ```text
-RK3588 端侧视觉推理 + ROS2 感知节点 + MoveIt2 仿真闭环 + 性能报告
+1. 官方 rknn_model_zoo 跑通 YOLO11
+2. 建立 RKNN C++ 推理核心库
+3. 封装 ROS2 Detection2D 节点
+4. 引入最新帧推理线程模型
+5. 接入双目 / 深度三维定位
+6. TF2 转换到 base_link
+7. NERO + MoveIt2 仿真规划
+8. 完成性能基线和 P0 优化
+9. 时间允许再接 RGA、DMA-BUF、MPP 和 RTSP
 ```
 
----
+主线优先级始终是：
 
-## 13. 推荐开发顺序
-
-1. `rknn_model_zoo` 跑通 YOLO
-2. `kaylorchen/rk3588-yolo-demo` 跑通摄像头实时检测
-3. 把 C++ 推理模块封装成 ROS2 节点
-4. 参考 `yolo_ros` 设计 topic 和 debug image
-5. 接 NERO MoveIt2 仿真
-6. 做性能统计和优化报告
-7. 最后再考虑 RGA、MPP、RTSP、DMA-BUF
-
-这条路线的优点是每一周都有可展示结果，不会一开始卡死在底层零拷贝或机械臂实机调试上。
+```text
+可复现 > 闭环完整 > 指标可信 > 底层优化数量
+```
